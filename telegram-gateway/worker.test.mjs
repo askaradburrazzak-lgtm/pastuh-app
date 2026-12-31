@@ -1,0 +1,32 @@
+import test from 'node:test';import assert from 'node:assert/strict';import worker,{Gateway,notification,validEvent} from './worker.js';
+class Memory {constructor(){this.map=new Map();this.tail=Promise.resolve()}async get(k){return structuredClone(this.map.get(k))}async put(k,v){this.map.set(k,structuredClone(v))}transaction(fn){const p=this.tail.then(()=>fn(this));this.tail=p.catch(()=>{});return p}}
+const env={BOT_TOKEN:'123456:fake-test-token',BOT_USERNAME:'astra_test_bot',WEBHOOK_SECRET:'x'.repeat(40),APP_ORIGIN:'https://example.test',PUBLIC_GATEWAY_URL:'https://gateway.test'};
+const apiResponse=(data,status=200)=>new Response(JSON.stringify(data),{status});const ok=result=>apiResponse({ok:true,result});
+const makeEvent=(kind='pay',receipt='12345678-abcd-1234-abcd-123456789abc')=>({id:kind+':'+receipt,kind,receipt,period:'2026-12',date:'2026-12-31'});
+test('gateway pairing, isolated session, test, idempotency, 429, uncertainty, reversal and revocation',async()=>{
+ const db=new Memory(),gateway=new Gateway({storage:db},env);const orig=globalThis.fetch;let mode='normal',posts=[],requestId;let delayedResolve;
+ globalThis.fetch=async (url,opts)=>{const method=String(url).split('/').at(-1),body=JSON.parse(opts.body);if(method==='getMe')return ok({id:999,username:'astra_test_bot'});if(method==='setWebhook')return ok(true);if(method==='getChat')return ok({type:'channel',title:'Тест',id:-10001});if(method==='getChatMember')return ok(body.user_id===999?{status:'administrator',can_post_messages:true}:{status:'creator'});
+ if(method==='sendMessage'){if(body.chat_id===1){requestId=body.reply_markup?.keyboard?.[0]?.[0]?.request_chat?.request_id??requestId;return ok({message_id:1})}
+ posts.push(body);if(mode==='rate')return apiResponse({ok:false,error_code:429,parameters:{retry_after:5}},429);if(mode==='blocked')return apiResponse({ok:false,error_code:403},403);if(mode==='timeout')throw Error('simulated lost response');if(mode==='delay')await new Promise(r=>{delayedResolve=r});return ok({message_id:posts.length})}throw Error(method)};
+ const call=async(route,body={},auth='')=>{const r=await gateway.fetch(new Request('https://internal/'+route,{method:'POST',headers:{Authorization:auth,'X-Rate-Key':'test'},body:JSON.stringify(body)}));return {http:r.status,...await r.json()}};
+ try{
+ const pair=await call('pair');assert.equal(pair.http,200);assert(!pair.url.includes(pair.secret));const auth='Bearer '+pair.session+'.'+pair.secret;assert.equal((await call('status',{},'Bearer '+pair.session+'.'+'a'.repeat(64))).http,401);
+ assert.equal((await call('event',makeEvent(),auth)).status,'blocked');
+ assert.equal((await call('confirm',{},auth)).http,409);
+ await call('webhook',{message:{from:{id:1},chat:{id:1,type:'private'},text:'/start '+pair.session}});assert.equal(typeof requestId,'number');
+ await call('webhook',{message:{from:{id:1},chat:{id:1,type:'private'},chat_shared:{chat_id:-10001,request_id:requestId+1}}});assert.equal((await call('status',{},auth)).status,'pending');
+ await call('webhook',{message:{from:{id:1},chat:{id:1,type:'private'},chat_shared:{chat_id:-10001,request_id:requestId}}});assert.equal((await call('status',{},auth)).status,'selected');assert.equal(posts.length,0);
+ assert.equal((await call('confirm',{},auth)).status,'connected');assert.equal((await call('confirm',{},auth)).status,'connected');assert.equal(posts.length,1);
+ const e=makeEvent();assert.equal((await call('event',e,auth)).status,'sent');assert.equal((await call('event',e,auth)).status,'sent');assert.equal(posts.length,2);assert(!posts[1].text.includes('chat_id'));assert.match(posts[1].text,/12345678ABCD/);
+ assert.equal((await call('event',makeEvent('reverse'),auth)).status,'sent');assert.equal(posts.length,3);assert.match(posts[2].text,/отменена/);
+ assert.equal((await call('event',{...e,date:'2026-12-30'},auth)).status,'blocked');assert.equal(posts.length,3);
+ const e2=makeEvent('pay','2'.repeat(32));mode='rate';assert.equal((await call('event',e2,auth)).status,'retry');mode='normal';assert.equal((await call('event',e2,auth)).status,'retry');const retryKey='event:'+pair.session+':'+e2.id;await db.put(retryKey,{...await db.get(retryKey),after:0});assert.equal((await call('event',e2,auth)).status,'sent');
+ const e3=makeEvent('pay','3'.repeat(32));mode='timeout';assert.equal((await call('event',e3,auth)).status,'uncertain');let count=posts.length;mode='normal';assert.equal((await call('event',e3,auth)).status,'uncertain');assert.equal(posts.length,count);
+ const e4=makeEvent('pay','4'.repeat(32));mode='delay';const first=call('event',e4,auth);while(!delayedResolve)await new Promise(r=>setTimeout(r,1));const second=await call('event',e4,auth);assert.equal(second.status,'retry');delayedResolve();assert.equal((await first).status,'sent');mode='normal';assert.equal((await call('event',e4,auth)).status,'sent');
+ const blocked=makeEvent('pay','6'.repeat(32));mode='blocked';assert.equal((await call('event',blocked,auth)).status,'blocked');mode='normal';assert.equal((await call('event',blocked,auth)).status,'blocked');assert.equal((await call('event',{...blocked,retryBlocked:true},auth)).status,'sent');assert.equal((await call('event',{...blocked,retryBlocked:true},auth)).status,'sent');
+ const pair2=await call('pair');const auth2='Bearer '+pair2.session+'.'+pair2.secret;assert.equal((await call('event',e,auth2)).status,'blocked');
+ await call('disconnect',{},auth);assert.equal((await call('event',makeEvent('pay','5'.repeat(32)),auth)).status,'blocked');
+ }finally{globalThis.fetch=orig}
+});
+test('webhook secret and cross-origin guard',async()=>{assert.equal((await worker.fetch(new Request('https://gateway.test/webhook',{method:'POST',body:'{}'}),env)).status,403);assert.equal((await worker.fetch(new Request('https://gateway.test/pair',{method:'POST',headers:{Origin:'https://evil.test'},body:'{}'}),env)).status,403);const r=await worker.fetch(new Request('https://gateway.test/pair',{method:'OPTIONS',headers:{Origin:env.APP_ORIGIN}}),env);assert.equal(r.status,204);assert.equal(r.headers.get('Access-Control-Allow-Origin'),env.APP_ORIGIN)});
+test('event format excludes private fields, allows original date only',()=>{const e=makeEvent();assert(validEvent(e));assert(!validEvent({...e,period:'2026-13'}));assert(!validEvent({...e,id:'wrong'}));assert(!notification({...e,name:'Private Name',phone:'1234',note:'secret'}).includes('Private Name'))});
